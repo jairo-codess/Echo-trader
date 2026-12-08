@@ -1,1 +1,4 @@
-streamlit>=1.37\nstreamlit-autorefresh>=1.0.1\nccxt>=4.3\npandas>=2.0\n
+streamlit>=1.37
+streamlit-autorefresh>=1.0.1
+ccxt>=4.3
+pandas>=2.0
