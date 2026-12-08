@@ -5,9 +5,12 @@ from streamlit_autorefresh import st_autorefresh
 from datetime import datetime, timezone
 
 st.set_page_config(page_title="ECHO TRADER", page_icon="📈", layout="centered")
+
 st.title("ECHO TRADER")
 st.caption("Paper trading only • $50 simulated starting balance • No live orders")
-st_autorefresh(interval=60_000, key="echo_refresh")
+
+# Refresh dashboard every 5 seconds
+st_autorefresh(interval=5_000, key="echo_refresh")
 
 STARTING_CASH = 50.0
 MAX_POSITION_FRACTION = 0.25
@@ -24,94 +27,241 @@ if "cash" not in st.session_state:
     st.session_state.trades = []
     st.session_state.equity_peak = STARTING_CASH
     st.session_state.day_start_equity = STARTING_CASH
+    st.session_state.previous_live_price = None
 
+
+@st.cache_data(ttl=15)
 def fetch_data(symbol):
-    # Kraken public market data; no API key required.
     exchange = ccxt.kraken({"enableRateLimit": True})
     candles = exchange.fetch_ohlcv(symbol, timeframe="15m", limit=100)
-    df = pd.DataFrame(candles, columns=["time", "open", "high", "low", "close", "volume"])
+
+    df = pd.DataFrame(
+        candles,
+        columns=["time", "open", "high", "low", "close", "volume"]
+    )
+
     df["ema9"] = df["close"].ewm(span=9, adjust=False).mean()
     df["ema21"] = df["close"].ewm(span=21, adjust=False).mean()
+
     delta = df["close"].diff()
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = (-delta.clip(upper=0)).rolling(14).mean()
+
     rs = gain / loss.replace(0, pd.NA)
     df["rsi"] = 100 - (100 / (1 + rs))
+
     return df
+
+
+def fetch_live_price(symbol):
+    exchange = ccxt.kraken({"enableRateLimit": True})
+    ticker = exchange.fetch_ticker(symbol)
+    return float(ticker["last"] or ticker["close"])
+
 
 def equity(mark_price):
     pos = st.session_state.position
+
     if pos is None:
         return st.session_state.cash
+
     return st.session_state.cash + pos["qty"] * mark_price
 
-st.info("This is a simple rules-based demo strategy, not an AI prediction system. It uses 15-minute EMA 9/21 and RSI signals. It does not place real trades.")
+
+st.info(
+    "Rules-based demo strategy, not an AI prediction system. "
+    "Uses 15-minute EMA 9/21 and RSI signals. No real trades."
+)
+
 symbol = st.selectbox("Market", ["BTC/USD", "ETH/USD"])
+
 try:
     df = fetch_data(symbol)
     last = df.iloc[-1]
-    price = float(last["close"])
-    st.metric(f"{symbol} last price", f"${price:,.2f}")
-    st.caption(f"Updated candle: {datetime.fromtimestamp(last['time']/1000, timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}")
 
+    # Live price, separate from the 15-minute candle data
+    price = fetch_live_price(symbol)
+
+    previous = st.session_state.previous_live_price
+
+    if previous is not None:
+        price_change = f"${price - previous:+,.2f}"
+    else:
+        price_change = None
+
+    st.metric(
+        f"{symbol} LIVE PRICE",
+        f"${price:,.2f}",
+        delta=price_change
+    )
+
+    st.session_state.previous_live_price = price
+
+    st.caption("Live price refreshes every 5 seconds.")
+
+    # Countdown to next 15-minute candle
+    now = datetime.now(timezone.utc)
+    elapsed = (now.minute % 15) * 60 + now.second
+    remaining = 900 - elapsed
+    minutes, seconds = divmod(remaining, 60)
+
+    st.metric(
+        "Next 15-minute candle",
+        f"{minutes:02d}:{seconds:02d}"
+    )
+
+    candle_time = datetime.fromtimestamp(
+        last["time"] / 1000, timezone.utc
+    ).strftime("%Y-%m-%d %H:%M UTC")
+
+    st.caption(f"Latest candle: {candle_time}")
+
+    # Strategy signal
     fast_up = last["ema9"] > last["ema21"]
     rsi = float(last["rsi"]) if pd.notna(last["rsi"]) else 50.0
-    signal = "BUY" if fast_up and 45 <= rsi <= 68 else ("SELL / EXIT" if (not fast_up or rsi >= 75) else "WAIT")
+
+    signal = (
+        "BUY" if fast_up and 45 <= rsi <= 68
+        else "SELL / EXIT" if (not fast_up or rsi >= 75)
+        else "WAIT"
+    )
+
     st.subheader("Current strategy signal")
-    st.write(f"**{signal}**  •  RSI: {rsi:.1f}")
+    st.write(f"**{signal}** • RSI: {rsi:.1f}")
 
     pos = st.session_state.position
     current_equity = equity(price)
-    st.session_state.equity_peak = max(st.session_state.equity_peak, current_equity)
-    drawdown = (st.session_state.equity_peak - current_equity) / st.session_state.equity_peak
-    daily_loss = max(0, (st.session_state.day_start_equity - current_equity) / st.session_state.day_start_equity)
+
+    st.session_state.equity_peak = max(
+        st.session_state.equity_peak, current_equity
+    )
+
+    drawdown = (
+        st.session_state.equity_peak - current_equity
+    ) / st.session_state.equity_peak
+
+    daily_loss = max(
+        0,
+        (st.session_state.day_start_equity - current_equity)
+        / st.session_state.day_start_equity
+    )
+
     halted = drawdown >= MAX_DRAWDOWN or daily_loss >= DAILY_LOSS_LIMIT
 
+    # Manage open simulated position
     if pos:
         change = (price - pos["entry"]) / pos["entry"]
-        if change <= -STOP_LOSS or change >= TAKE_PROFIT or signal == "SELL / EXIT":
+
+        if (
+            change <= -STOP_LOSS
+            or change >= TAKE_PROFIT
+            or signal == "SELL / EXIT"
+        ):
             exit_price = price * (1 - SLIPPAGE)
             proceeds = pos["qty"] * exit_price * (1 - FEE_RATE)
             pnl = proceeds - pos["cost"]
+
             st.session_state.cash += proceeds
-            st.session_state.trades.append({"time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), "side": "SELL", "price": exit_price, "pnl": pnl})
+
+            st.session_state.trades.append({
+                "time": datetime.now(timezone.utc).strftime(
+                    "%Y-%m-%d %H:%M UTC"
+                ),
+                "side": "SELL",
+                "price": exit_price,
+                "pnl": pnl
+            })
+
             st.session_state.position = None
             st.success(f"Simulated position closed. P/L: ${pnl:.2f}")
             pos = None
 
+    # Open simulated position
     if pos is None and signal == "BUY" and not halted:
-        spend = min(st.session_state.cash, current_equity * MAX_POSITION_FRACTION)
+        spend = min(
+            st.session_state.cash,
+            current_equity * MAX_POSITION_FRACTION
+        )
+
         if spend > 1:
             entry_price = price * (1 + SLIPPAGE)
             qty = (spend * (1 - FEE_RATE)) / entry_price
+
             st.session_state.cash -= spend
-            st.session_state.position = {"entry": entry_price, "qty": qty, "cost": spend}
-            st.session_state.trades.append({"time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), "side": "BUY", "price": entry_price, "pnl": 0.0})
+
+            st.session_state.position = {
+                "entry": entry_price,
+                "qty": qty,
+                "cost": spend
+            }
+
+            st.session_state.trades.append({
+                "time": datetime.now(timezone.utc).strftime(
+                    "%Y-%m-%d %H:%M UTC"
+                ),
+                "side": "BUY",
+                "price": entry_price,
+                "pnl": 0.0
+            })
+
             st.success(f"Simulated BUY opened using ${spend:.2f}.")
 
+    # Account display
     pos = st.session_state.position
     current_equity = equity(price)
+
     c1, c2 = st.columns(2)
     c1.metric("Simulated cash", f"${st.session_state.cash:.2f}")
     c2.metric("Estimated equity", f"${current_equity:.2f}")
-    st.write("**Open position:**", "None" if pos is None else f"{pos['qty']:.6f} {symbol.split('/')[0]} at ${pos['entry']:,.2f}")
+
+    st.write(
+        "**Open position:**",
+        "None" if pos is None
+        else f"{pos['qty']:.6f} {symbol.split('/')[0]} at ${pos['entry']:,.2f}"
+    )
+
     if halted:
-        st.warning("Risk brake active: daily loss or maximum drawdown limit reached. New simulated entries are paused.")
-    st.line_chart(df.set_index(pd.to_datetime(df["time"], unit="ms", utc=True))["close"])
+        st.warning(
+            "Risk brake active: daily loss or maximum drawdown "
+            "limit reached. New simulated entries are paused."
+        )
+
+    st.line_chart(
+        df.set_index(
+            pd.to_datetime(df["time"], unit="ms", utc=True)
+        )["close"]
+    )
+
 except Exception as exc:
-    st.error("Could not load market data right now. Check your connection and refresh.")
+    st.error("Could not load market data right now. Check your connection.")
     st.caption(f"Technical detail: {exc}")
 
 st.subheader("Recent simulated trades")
+
 if st.session_state.trades:
-    st.dataframe(pd.DataFrame(st.session_state.trades).tail(20), use_container_width=True)
+    st.dataframe(
+        pd.DataFrame(st.session_state.trades).tail(20),
+        use_container_width=True
+    )
 else:
     st.write("No simulated trades yet.")
 
 st.divider()
+
 if st.button("Reset paper account to $50"):
-    for key in ["cash", "position", "trades", "equity_peak", "day_start_equity"]:
+    for key in [
+        "cash",
+        "position",
+        "trades",
+        "equity_peak",
+        "day_start_equity",
+        "previous_live_price"
+    ]:
         st.session_state.pop(key, None)
+
     st.rerun()
 
-st.caption("Educational paper-trading prototype. It may make losing simulated trades. It is not connected to a broker.")
+st.caption(
+    "Educational paper-trading prototype. It can make losing simulated "
+    "trades and is not connected to a broker."
+)
