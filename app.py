@@ -1,3 +1,4 @@
+
 import streamlit as st
 import pandas as pd
 import ccxt
@@ -9,7 +10,6 @@ st.set_page_config(page_title="ECHO TRADER", page_icon="📈", layout="centered"
 st.title("ECHO TRADER")
 st.caption("Paper trading only • $50 simulated starting balance • No live orders")
 
-# Refresh dashboard every 5 seconds
 st_autorefresh(interval=5_000, key="echo_refresh")
 
 STARTING_CASH = 50.0
@@ -61,10 +61,8 @@ def fetch_live_price(symbol):
 
 def equity(mark_price):
     pos = st.session_state.position
-
     if pos is None:
         return st.session_state.cash
-
     return st.session_state.cash + pos["qty"] * mark_price
 
 
@@ -78,37 +76,21 @@ symbol = st.selectbox("Market", ["BTC/USD", "ETH/USD"])
 try:
     df = fetch_data(symbol)
     last = df.iloc[-1]
-
-    # Live price, separate from the 15-minute candle data
     price = fetch_live_price(symbol)
 
     previous = st.session_state.previous_live_price
+    price_change = f"${price - previous:+,.2f}" if previous is not None else None
 
-    if previous is not None:
-        price_change = f"${price - previous:+,.2f}"
-    else:
-        price_change = None
-
-    st.metric(
-        f"{symbol} LIVE PRICE",
-        f"${price:,.2f}",
-        delta=price_change
-    )
-
+    st.metric(f"{symbol} LIVE PRICE", f"${price:,.2f}", delta=price_change)
     st.session_state.previous_live_price = price
-
     st.caption("Live price refreshes every 5 seconds.")
 
-    # Countdown to next 15-minute candle
     now = datetime.now(timezone.utc)
     elapsed = (now.minute % 15) * 60 + now.second
     remaining = 900 - elapsed
     minutes, seconds = divmod(remaining, 60)
 
-    st.metric(
-        "Next 15-minute candle",
-        f"{minutes:02d}:{seconds:02d}"
-    )
+    st.metric("Next 15-minute candle", f"{minutes:02d}:{seconds:02d}")
 
     candle_time = datetime.fromtimestamp(
         last["time"] / 1000, timezone.utc
@@ -116,7 +98,6 @@ try:
 
     st.caption(f"Latest candle: {candle_time}")
 
-    # Strategy signal
     fast_up = last["ema9"] > last["ema21"]
     rsi = float(last["rsi"]) if pd.notna(last["rsi"]) else 50.0
 
@@ -148,7 +129,6 @@ try:
 
     halted = drawdown >= MAX_DRAWDOWN or daily_loss >= DAILY_LOSS_LIMIT
 
-    # Manage open simulated position
     if pos:
         change = (price - pos["entry"]) / pos["entry"]
 
@@ -176,7 +156,6 @@ try:
             st.success(f"Simulated position closed. P/L: ${pnl:.2f}")
             pos = None
 
-    # Open simulated position
     if pos is None and signal == "BUY" and not halted:
         spend = min(
             st.session_state.cash,
@@ -206,7 +185,6 @@ try:
 
             st.success(f"Simulated BUY opened using ${spend:.2f}.")
 
-    # Account display
     pos = st.session_state.position
     current_equity = equity(price)
 
@@ -221,10 +199,7 @@ try:
     )
 
     if halted:
-        st.warning(
-            "Risk brake active: daily loss or maximum drawdown "
-            "limit reached. New simulated entries are paused."
-        )
+        st.warning("Risk brake active. New simulated entries are paused.")
 
     st.line_chart(
         df.set_index(
@@ -236,15 +211,55 @@ except Exception as exc:
     st.error("Could not load market data right now. Check your connection.")
     st.caption(f"Technical detail: {exc}")
 
-st.subheader("Recent simulated trades")
 
-if st.session_state.trades:
-    st.dataframe(
-        pd.DataFrame(st.session_state.trades).tail(20),
-        use_container_width=True
+# PERFORMANCE DASHBOARD
+st.divider()
+st.header("ECHO TRADER Performance")
+
+closed_trades = [
+    trade for trade in st.session_state.trades
+    if trade["side"] == "SELL"
+]
+
+total_trades = len(closed_trades)
+wins = [trade for trade in closed_trades if trade["pnl"] > 0]
+losses = [trade for trade in closed_trades if trade["pnl"] < 0]
+
+total_profit = sum(trade["pnl"] for trade in closed_trades)
+win_rate = (len(wins) / total_trades * 100) if total_trades else 0
+average_trade = total_profit / total_trades if total_trades else 0
+
+a, b = st.columns(2)
+a.metric("Realized P/L", f"${total_profit:+.2f}")
+b.metric("Win rate", f"{win_rate:.1f}%")
+
+c, d = st.columns(2)
+c.metric("Closed trades", total_trades)
+d.metric("Wins / Losses", f"{len(wins)} / {len(losses)}")
+
+st.metric("Average P/L per closed trade", f"${average_trade:+.2f}")
+
+if closed_trades:
+    history = pd.DataFrame(closed_trades)
+    history["cumulative_pnl"] = history["pnl"].cumsum()
+
+    st.subheader("Cumulative trading results")
+    st.line_chart(
+        history.set_index("time")["cumulative_pnl"]
     )
+
+    st.subheader("Closed trade history")
+    display_history = history[["time", "price", "pnl"]].copy()
+    display_history.columns = ["Time", "Exit price", "Profit / Loss"]
+    st.dataframe(display_history, use_container_width=True)
+
 else:
-    st.write("No simulated trades yet.")
+    st.info("No closed trades yet. Performance stats will appear here.")
+
+st.caption(
+    "Performance reflects this app session's simulated closed trades. "
+    "It may reset if the app session restarts."
+)
 
 st.divider()
 
@@ -262,6 +277,6 @@ if st.button("Reset paper account to $50"):
     st.rerun()
 
 st.caption(
-    "Educational paper-trading prototype. It can make losing simulated "
-    "trades and is not connected to a broker."
+    "Educational paper-trading prototype. Simulated results do not "
+    "predict real trading performance. No broker connection."
 )
