@@ -7,8 +7,6 @@ from datetime import datetime, timezone
 st.set_page_config(page_title="ECHO TRADER", page_icon="📈", layout="centered")
 st.title("ECHO TRADER")
 st.caption("Paper trading only • $50 simulated starting balance • No live orders")
-
-# Refresh the dashboard while the page is open.
 st_autorefresh(interval=60_000, key="echo_refresh")
 
 STARTING_CASH = 50.0
@@ -26,10 +24,10 @@ if "cash" not in st.session_state:
     st.session_state.trades = []
     st.session_state.equity_peak = STARTING_CASH
     st.session_state.day_start_equity = STARTING_CASH
-    st.session_state.day = datetime.now(timezone.utc).date()
 
 def fetch_data(symbol):
-    exchange = ccxt.binance({"enableRateLimit": True})
+    # Kraken public market data; no API key required.
+    exchange = ccxt.kraken({"enableRateLimit": True})
     candles = exchange.fetch_ohlcv(symbol, timeframe="15m", limit=100)
     df = pd.DataFrame(candles, columns=["time", "open", "high", "low", "close", "volume"])
     df["ema9"] = df["close"].ewm(span=9, adjust=False).mean()
@@ -43,11 +41,12 @@ def fetch_data(symbol):
 
 def equity(mark_price):
     pos = st.session_state.position
-    unrealized = 0.0 if pos is None else pos["qty"] * (mark_price - pos["entry"])
-    return st.session_state.cash + (0 if pos is None else pos["qty"] * mark_price) + unrealized
+    if pos is None:
+        return st.session_state.cash
+    return st.session_state.cash + pos["qty"] * mark_price
 
 st.info("This is a simple rules-based demo strategy, not an AI prediction system. It uses 15-minute EMA 9/21 and RSI signals. It does not place real trades.")
-symbol = st.selectbox("Market", ["BTC/USDT", "ETH/USDT"])
+symbol = st.selectbox("Market", ["BTC/USD", "ETH/USD"])
 try:
     df = fetch_data(symbol)
     last = df.iloc[-1]
@@ -68,7 +67,6 @@ try:
     daily_loss = max(0, (st.session_state.day_start_equity - current_equity) / st.session_state.day_start_equity)
     halted = drawdown >= MAX_DRAWDOWN or daily_loss >= DAILY_LOSS_LIMIT
 
-    # Simulated exit rules
     if pos:
         change = (price - pos["entry"]) / pos["entry"]
         if change <= -STOP_LOSS or change >= TAKE_PROFIT or signal == "SELL / EXIT":
@@ -76,27 +74,19 @@ try:
             proceeds = pos["qty"] * exit_price * (1 - FEE_RATE)
             pnl = proceeds - pos["cost"]
             st.session_state.cash += proceeds
-            st.session_state.trades.append({
-                "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-                "side": "SELL", "price": exit_price, "pnl": pnl
-            })
+            st.session_state.trades.append({"time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), "side": "SELL", "price": exit_price, "pnl": pnl})
             st.session_state.position = None
             st.success(f"Simulated position closed. P/L: ${pnl:.2f}")
             pos = None
 
-    # Simulated entry; no leverage, max 25% of current cash.
     if pos is None and signal == "BUY" and not halted:
         spend = min(st.session_state.cash, current_equity * MAX_POSITION_FRACTION)
         if spend > 1:
             entry_price = price * (1 + SLIPPAGE)
             qty = (spend * (1 - FEE_RATE)) / entry_price
-            cost = spend
-            st.session_state.cash -= cost
-            st.session_state.position = {"entry": entry_price, "qty": qty, "cost": cost}
-            st.session_state.trades.append({
-                "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-                "side": "BUY", "price": entry_price, "pnl": 0.0
-            })
+            st.session_state.cash -= spend
+            st.session_state.position = {"entry": entry_price, "qty": qty, "cost": spend}
+            st.session_state.trades.append({"time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), "side": "BUY", "price": entry_price, "pnl": 0.0})
             st.success(f"Simulated BUY opened using ${spend:.2f}.")
 
     pos = st.session_state.position
@@ -120,8 +110,8 @@ else:
 
 st.divider()
 if st.button("Reset paper account to $50"):
-    for key in ["cash", "position", "trades", "equity_peak", "day_start_equity", "day"]:
+    for key in ["cash", "position", "trades", "equity_peak", "day_start_equity"]:
         st.session_state.pop(key, None)
     st.rerun()
 
-st.caption("Educational paper-trading prototype. It may make losing simulated trades. It is not financial advice and is not connected to a broker.")
+st.caption("Educational paper-trading prototype. It may make losing simulated trades. It is not connected to a broker.")

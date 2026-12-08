@@ -1,22 +1,12 @@
 # ECHO TRADER v1
 
-A phone-friendly Streamlit paper-trading prototype.
+A phone-friendly Streamlit paper-trading prototype using Kraken public market data.
 
-## What it does
-- Watches BTC/USDT or ETH/USDT public market candles from Binance.
-- Uses a simple 15-minute EMA 9/21 and RSI ruleset.
-- Starts with a $50 simulated balance.
-- Simulates entries/exits, fees, slippage, stop loss, take profit, and risk brakes.
-- Does **not** connect to a broker or place real orders.
+- Watches BTC/USD or ETH/USD 15-minute candles.
+- Uses EMA 9/21 and RSI rules.
+- Starts with $50 simulated cash.
+- Simulates trades only; no broker connection, API keys, leverage, or live orders.
 
-## Run locally
-```bash
-pip install -r requirements.txt
-streamlit run app.py
-```
+Deploy by pushing `app.py` and `requirements.txt` to GitHub, then selecting `app.py` in Streamlit Community Cloud.
 
-## Deploy
-Push `app.py` and `requirements.txt` to a GitHub repository, then deploy that repository with Streamlit Community Cloud. Select `app.py` as the main file.
-
-## Important limitations
-This is a rules-based demo, not an AI trading system. It only refreshes while the app session is active; free hosting may sleep, and session state may reset. Paper results are not evidence of future profitability. Do not add exchange API keys or real-money execution to this prototype.
+This is a rules-based demo, not an AI prediction system. The dashboard only refreshes while its session is active. Paper results do not predict future performance.
