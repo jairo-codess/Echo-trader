@@ -22,13 +22,74 @@ MAX_DRAWDOWN = 0.10
 FEE_RATE = 0.001
 SLIPPAGE = 0.0005
 
+@st.cache_resource
+def get_supabase():
+    return create_client(
+        st.secrets["SUPABASE_URL"],
+        st.secrets["SUPABASE_KEY"]
+    )
+
+
+def load_saved_state():
+    try:
+        client = get_supabase()
+        result = (
+            client.table("bot_state")
+            .select("state")
+            .eq("id", "main")
+            .maybe_single()
+            .execute()
+        )
+        if result and result.data:
+            return result.data["state"]
+    except Exception as e:
+        st.warning(f"Could not load saved account: {e}")
+    return None
+
+
+def save_state():
+    try:
+        client = get_supabase()
+        state = {
+            "cash": st.session_state.cash,
+            "position": st.session_state.position,
+            "trades": st.session_state.trades,
+            "equity_peak": st.session_state.equity_peak,
+            "day_start_equity": st.session_state.day_start_equity,
+        }
+        client.table("bot_state").upsert({
+            "id": "main",
+            "state": state
+        }).execute()
+    except Exception as e:
+        st.warning(f"Could not save account: {e}")
+
+
+
 if "cash" not in st.session_state:
-    st.session_state.cash = STARTING_CASH
-    st.session_state.position = None
-    st.session_state.trades = []
-    st.session_state.equity_peak = STARTING_CASH
-    st.session_state.day_start_equity = STARTING_CASH
+    saved_state = load_saved_state()
+
+    if saved_state:
+        st.session_state.cash = float(
+            saved_state.get("cash", STARTING_CASH)
+        )
+        st.session_state.position = saved_state.get("position")
+        st.session_state.trades = saved_state.get("trades", [])
+        st.session_state.equity_peak = float(
+            saved_state.get("equity_peak", STARTING_CASH)
+        )
+        st.session_state.day_start_equity = float(
+            saved_state.get("day_start_equity", STARTING_CASH)
+        )
+    else:
+        st.session_state.cash = STARTING_CASH
+        st.session_state.position = None
+        st.session_state.trades = []
+        st.session_state.equity_peak = STARTING_CASH
+        st.session_state.day_start_equity = STARTING_CASH
+
     st.session_state.previous_live_price = None
+
 
 
 @st.cache_data(ttl=15)
