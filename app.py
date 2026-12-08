@@ -2,6 +2,7 @@
 import streamlit as st
 import pandas as pd
 import ccxt
+from supabase import create_client
 from streamlit_autorefresh import st_autorefresh
 from datetime import datetime, timezone
 
