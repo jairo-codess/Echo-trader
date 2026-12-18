@@ -102,6 +102,12 @@ if selected in frames:
     row=frame.iloc[-2] if len(frame)>1 else frame.iloc[-1]
     signal=get_signal(row)
     candle_id=str(int(row["time"]))
+    # Monitor protective exits on every refresh, not just once per candle.
+    open_pos=state.get("position")
+    if open_pos and open_pos["symbol"]==selected:
+        move=(price-open_pos["entry"])/open_pos["entry"]
+        if move<=-STOP: close_position(price,"Stop-loss")
+        elif move>=TARGET: close_position(price,"Take-profit")
     if state["last_candle"].get(selected)!=candle_id:
         state["last_candle"][selected]=candle_id
         current=equity(price)
@@ -114,11 +120,8 @@ if selected in frames:
         daily=max(0,(state["day_start_equity"]-current)/state["day_start_equity"]) if state["day_start_equity"] else 0
         halted=dd>=MAX_DD or daily>=DAILY_LIMIT
         pos=state.get("position")
-        if pos and pos["symbol"]==selected:
-            move=(price-pos["entry"])/pos["entry"]
-            if move<=-STOP: close_position(price,"Stop-loss")
-            elif move>=TARGET: close_position(price,"Take-profit")
-            elif signal["action"]=="EXIT": close_position(price,"Strategy exit")
+        if pos and pos["symbol"]==selected and signal["action"]=="EXIT":
+            close_position(price,"Strategy exit")
         if state["bot_running"] and not halted and state.get("position") is None and signal["action"]=="BUY":
             spend=min(float(state["cash"]),current*FRACTION)
             if spend>1:
