@@ -5,6 +5,7 @@ import ccxt
 from streamlit_autorefresh import st_autorefresh
 from src.engine import add_indicators, get_signal, run_backtest
 from src.storage import load_state, save_state
+from src.risk import calculate_affordable_position_size
 
 st.set_page_config(page_title="ECHO TRADER 2", page_icon="📈", layout="wide")
 st.title("ECHO TRADER 2")
@@ -12,6 +13,7 @@ st.caption("Paper trading only • $50 simulated starting balance • No live or
 st_autorefresh(interval=15000, key="echo_refresh")
 
 STARTING_CASH, FRACTION = 50.0, .25
+RISK_FRACTION = .005
 STOP, TARGET, DAILY_LIMIT, MAX_DD = .015, .025, .03, .10
 FEE, SLIPPAGE = .001, .0005
 MARKETS = ["BTC/USD", "ETH/USD"]
@@ -111,7 +113,9 @@ if selected in frames:
         elif move>=TARGET: close_position(position_price,"Take-profit")
     if state["last_candle"].get(selected)!=candle_id:
         state["last_candle"][selected]=candle_id
-        current=equity(price)
+        open_pos=state.get("position")
+        portfolio_mark=prices.get(open_pos["symbol"], price) if open_pos else price
+        current=equity(portfolio_mark)
         today=datetime.now(timezone.utc).date().isoformat()
         if state["day_key"]!=today:
             state["day_key"]=today; state["day_start_equity"]=current
@@ -124,9 +128,15 @@ if selected in frames:
         if pos and pos["symbol"]==selected and signal["action"]=="EXIT":
             close_position(price,"Strategy exit")
         if state["bot_running"] and not halted and state.get("position") is None and signal["action"]=="BUY":
-            spend=min(float(state["cash"]),current*FRACTION)
-            if spend>1:
-                entry=price*(1+SLIPPAGE); qty=spend*(1-FEE)/entry
+            entry=price*(1+SLIPPAGE)
+            sizing=calculate_affordable_position_size(
+                equity=current, cash=float(state["cash"]), entry_price=entry,
+                stop_price=entry*(1-STOP), fee_rate=FEE,
+                risk_fraction=RISK_FRACTION, max_position_fraction=FRACTION,
+            )
+            spend=sizing["total_cost"]
+            qty=sizing["quantity"]
+            if qty>0 and spend>1:
                 state["cash"]-=spend
                 state["position"]={"symbol":selected,"entry":entry,"qty":qty,"cost":spend}
                 state["trades"].append({"time":datetime.now(timezone.utc).isoformat(),"symbol":selected,
@@ -157,7 +167,7 @@ c.metric("Open P/L",f"USD {total_equity-state['cash']:+.2f}")
 d.metric("Daily P/L",f"USD {daily_pnl:+.2f}")
 if pos: st.write(f"Open: {pos['symbol']} • {pos['qty']:.6f} units • entry USD {pos['entry']:,.2f}")
 else: st.write("Open position: None")
-st.caption("Risk controls: 1.5% stop-loss • 2.5% take-profit • 3% daily loss brake • 10% max drawdown brake.")
+st.caption("Risk controls: 0.5% equity risk per trade • 25% max position • 1.5% stop-loss • 2.5% take-profit • 3% daily loss brake • 10% max drawdown brake.")
 
 # Journal and stats
 st.header("Trade journal & performance")
@@ -189,6 +199,10 @@ if "backtest" in st.session_state:
     q2.metric("Net P/L",f"USD {result['net_pnl']:+.2f}")
     q3.metric("Win rate",f"{result['win_rate']:.1f}%")
     q4.metric("Max drawdown",f"{result['max_drawdown']:.1f}%")
+    q5,q6,q7=st.columns(3)
+    q5.metric("Profit factor",f"{result['profit_factor']:.2f}" if result["profit_factor"] != float("inf") else "∞")
+    q6.metric("Trade expectancy",f"USD {result['expectancy']:+.2f}")
+    q7.metric("Longest losing streak",result["max_consecutive_losses"])
 
 # Alerts and persistence
 st.header("Alerts")
