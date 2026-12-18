@@ -12,9 +12,10 @@ def test_position_size_respects_risk_budget_and_notional_cap():
         max_position_fraction=0.25,
     )
 
-    assert result["quantity"] == pytest.approx(5)
-    assert result["notional"] == pytest.approx(500)
-    assert result["estimated_stop_risk"] == pytest.approx(10)
+    # The 25% notional cap binds before the full risk budget is used.
+    assert result["quantity"] == pytest.approx(2.5)
+    assert result["notional"] == pytest.approx(250)
+    assert result["estimated_stop_risk"] == pytest.approx(5)
 
 
 def test_position_size_is_capped_when_risk_budget_allows_too_large_position():
