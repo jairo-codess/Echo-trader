@@ -104,10 +104,11 @@ if selected in frames:
     candle_id=str(int(row["time"]))
     # Monitor protective exits on every refresh, not just once per candle.
     open_pos=state.get("position")
-    if open_pos and open_pos["symbol"]==selected:
-        move=(price-open_pos["entry"])/open_pos["entry"]
-        if move<=-STOP: close_position(price,"Stop-loss")
-        elif move>=TARGET: close_position(price,"Take-profit")
+    if open_pos and open_pos["symbol"] in prices:
+        position_price=prices[open_pos["symbol"]]
+        move=(position_price-open_pos["entry"])/open_pos["entry"]
+        if move<=-STOP: close_position(position_price,"Stop-loss")
+        elif move>=TARGET: close_position(position_price,"Take-profit")
     if state["last_candle"].get(selected)!=candle_id:
         state["last_candle"][selected]=candle_id
         current=equity(price)
