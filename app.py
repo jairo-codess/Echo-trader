@@ -1,344 +1,220 @@
-
-import streamlit as st
-import pandas as pd
-import ccxt
-from supabase import create_client
-from streamlit_autorefresh import st_autorefresh
 from datetime import datetime, timezone
+import pandas as pd
+import streamlit as st
+import ccxt
+from streamlit_autorefresh import st_autorefresh
+from src.engine import add_indicators, get_signal, run_backtest
+from src.storage import load_state, save_state
+from src.risk import calculate_affordable_position_size
 
-st.set_page_config(page_title="ECHO TRADER", page_icon="📈", layout="centered")
-
-st.title("ECHO TRADER")
+st.set_page_config(page_title="ECHO TRADER 2", page_icon="📈", layout="wide")
+st.title("ECHO TRADER 2")
 st.caption("Paper trading only • $50 simulated starting balance • No live orders")
+st_autorefresh(interval=15000, key="echo_refresh")
 
-st_autorefresh(interval=5_000, key="echo_refresh")
+STARTING_CASH, FRACTION = 50.0, .25
+RISK_FRACTION = .005
+STOP, TARGET, DAILY_LIMIT, MAX_DD = .015, .025, .03, .10
+FEE, SLIPPAGE = .001, .0005
+MARKETS = ["BTC/USD", "ETH/USD"]
 
-STARTING_CASH = 50.0
-MAX_POSITION_FRACTION = 0.25
-STOP_LOSS = 0.015
-TAKE_PROFIT = 0.025
-DAILY_LOSS_LIMIT = 0.03
-MAX_DRAWDOWN = 0.10
-FEE_RATE = 0.001
-SLIPPAGE = 0.0005
+def fresh_state():
+    return {"cash":50.0,"position":None,"trades":[],"equity_peak":50.0,
+            "day_start_equity":50.0,"day_key":datetime.now(timezone.utc).date().isoformat(),
+            "bot_running":False,"last_candle":{},"alerts":["Fresh $50 paper account created."]}
 
-@st.cache_resource
-def get_supabase():
-    return create_client(
-        st.secrets["SUPABASE_URL"],
-        st.secrets["SUPABASE_KEY"]
-    )
+if "echo_state" not in st.session_state:
+    saved,msg=load_state()
+    st.session_state.echo_state=saved if isinstance(saved,dict) else fresh_state()
+    st.session_state.storage_message=msg
+state=st.session_state.echo_state
+for key,value in fresh_state().items(): state.setdefault(key,value)
 
+def alert(message):
+    state["alerts"].insert(0,datetime.now(timezone.utc).strftime("%H:%M:%S UTC")+" — "+message)
+    state["alerts"]=state["alerts"][:50]
 
-def load_saved_state():
+def persist():
+    ok,msg=save_state(state)
+    st.session_state.storage_message=msg
+    return ok
+
+@st.cache_data(ttl=20,show_spinner=False)
+def candles(symbol):
+    ex=ccxt.kraken({"enableRateLimit":True,"timeout":15000})
+    raw=ex.fetch_ohlcv(symbol,timeframe="15m",limit=250)
+    frame=pd.DataFrame(raw,columns=["time","open","high","low","close","volume"])
+    return add_indicators(frame)
+
+@st.cache_data(ttl=5,show_spinner=False)
+def ticker(symbol):
+    ex=ccxt.kraken({"enableRateLimit":True,"timeout":15000})
+    result=ex.fetch_ticker(symbol)
+    return float(result.get("last") or result.get("close"))
+
+def equity(price):
+    pos=state.get("position")
+    return float(state["cash"])+(pos["qty"]*price if pos else 0.0)
+
+def close_position(price,reason):
+    pos=state.get("position")
+    if not pos: return
+    exit_price=price*(1-SLIPPAGE)
+    proceeds=pos["qty"]*exit_price*(1-FEE)
+    pnl=proceeds-pos["cost"]
+    state["cash"]+=proceeds
+    state["trades"].append({"time":datetime.now(timezone.utc).isoformat(),"symbol":pos["symbol"],
+        "side":"CLOSE","entry":pos["entry"],"price":exit_price,"qty":pos["qty"],
+        "pnl":pnl,"reason":reason,"status":"closed"})
+    state["position"]=None
+    alert(f"{pos['symbol']} closed ({reason}); P/L USD {pnl:+.2f}")
+
+# Controls
+left,middle,right=st.columns([1,1,2])
+with left:
+    if st.button("▶ Start bot",type="primary",use_container_width=True,disabled=state["bot_running"]):
+        state["bot_running"]=True; alert("Paper bot started."); persist(); st.rerun()
+with middle:
+    if st.button("■ Stop bot",use_container_width=True,disabled=not state["bot_running"]):
+        state["bot_running"]=False; alert("Bot paused; open position remains monitored."); persist(); st.rerun()
+with right:
+    st.metric("Bot status","RUNNING" if state["bot_running"] else "STOPPED")
+
+st.info("Rules-based paper system, not an AI prediction model. Bot starts stopped. No real orders, broker connection, or leverage.")
+
+# Market scanner
+st.header("Market scanner")
+frames,prices,scan={}, {}, []
+for market in MARKETS:
     try:
-        client = get_supabase()
-        result = (
-            client.table("bot_state")
-            .select("state")
-            .eq("id", "main")
-            .maybe_single()
-            .execute()
-        )
-        if result and result.data:
-            return result.data["state"]
-    except Exception as e:
-        st.warning(f"Could not load saved account: {e}")
-    return None
-
-
-def save_state():
-    try:
-        client = get_supabase()
-        state = {
-            "cash": st.session_state.cash,
-            "position": st.session_state.position,
-            "trades": st.session_state.trades,
-            "equity_peak": st.session_state.equity_peak,
-            "day_start_equity": st.session_state.day_start_equity,
-        }
-        client.table("bot_state").upsert({
-            "id": "main",
-            "state": state
-        }).execute()
-    except Exception as e:
-        st.warning(f"Could not save account: {e}")
-
-
-
-if "cash" not in st.session_state:
-    saved_state = load_saved_state()
-
-    if saved_state:
-        st.session_state.cash = float(
-            saved_state.get("cash", STARTING_CASH)
-        )
-        st.session_state.position = saved_state.get("position")
-        st.session_state.trades = saved_state.get("trades", [])
-        st.session_state.equity_peak = float(
-            saved_state.get("equity_peak", STARTING_CASH)
-        )
-        st.session_state.day_start_equity = float(
-            saved_state.get("day_start_equity", STARTING_CASH)
-        )
-    else:
-        st.session_state.cash = STARTING_CASH
-        st.session_state.position = None
-        st.session_state.trades = []
-        st.session_state.equity_peak = STARTING_CASH
-        st.session_state.day_start_equity = STARTING_CASH
-
-    st.session_state.previous_live_price = None
-
-
-
-@st.cache_data(ttl=15)
-def fetch_data(symbol):
-    exchange = ccxt.kraken({"enableRateLimit": True})
-    candles = exchange.fetch_ohlcv(symbol, timeframe="15m", limit=100)
-
-    df = pd.DataFrame(
-        candles,
-        columns=["time", "open", "high", "low", "close", "volume"]
-    )
-
-    df["ema9"] = df["close"].ewm(span=9, adjust=False).mean()
-    df["ema21"] = df["close"].ewm(span=21, adjust=False).mean()
-
-    delta = df["close"].diff()
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = (-delta.clip(upper=0)).rolling(14).mean()
-
-    rs = gain / loss.replace(0, pd.NA)
-    df["rsi"] = 100 - (100 / (1 + rs))
-
-    return df
-
-
-def fetch_live_price(symbol):
-    exchange = ccxt.kraken({"enableRateLimit": True})
-    ticker = exchange.fetch_ticker(symbol)
-    return float(ticker["last"] or ticker["close"])
-
-
-def equity(mark_price):
-    pos = st.session_state.position
-    if pos is None:
-        return st.session_state.cash
-    return st.session_state.cash + pos["qty"] * mark_price
-
-
-st.info(
-    "Rules-based demo strategy, not an AI prediction system. "
-    "Uses 15-minute EMA 9/21 and RSI signals. No real trades."
-)
-
-symbol = st.selectbox("Market", ["BTC/USD", "ETH/USD"])
-
-try:
-    df = fetch_data(symbol)
-    last = df.iloc[-1]
-    price = fetch_live_price(symbol)
-
-    previous = st.session_state.previous_live_price
-    price_change = f"${price - previous:+,.2f}" if previous is not None else None
-
-    st.metric(f"{symbol} LIVE PRICE", f"${price:,.2f}", delta=price_change)
-    st.session_state.previous_live_price = price
-    st.caption("Live price refreshes every 5 seconds.")
-
-    now = datetime.now(timezone.utc)
-    elapsed = (now.minute % 15) * 60 + now.second
-    remaining = 900 - elapsed
-    minutes, seconds = divmod(remaining, 60)
-
-    st.metric("Next 15-minute candle", f"{minutes:02d}:{seconds:02d}")
-
-    candle_time = datetime.fromtimestamp(
-        last["time"] / 1000, timezone.utc
-    ).strftime("%Y-%m-%d %H:%M UTC")
-
-    st.caption(f"Latest candle: {candle_time}")
-
-    fast_up = last["ema9"] > last["ema21"]
-    rsi = float(last["rsi"]) if pd.notna(last["rsi"]) else 50.0
-
-    signal = (
-        "BUY" if fast_up and 45 <= rsi <= 68
-        else "SELL / EXIT" if (not fast_up or rsi >= 75)
-        else "WAIT"
-    )
-
-    st.subheader("Current strategy signal")
-    st.write(f"**{signal}** • RSI: {rsi:.1f}")
-
-    pos = st.session_state.position
-    current_equity = equity(price)
-
-    st.session_state.equity_peak = max(
-        st.session_state.equity_peak, current_equity
-    )
-
-    drawdown = (
-        st.session_state.equity_peak - current_equity
-    ) / st.session_state.equity_peak
-
-    daily_loss = max(
-        0,
-        (st.session_state.day_start_equity - current_equity)
-        / st.session_state.day_start_equity
-    )
-
-    halted = drawdown >= MAX_DRAWDOWN or daily_loss >= DAILY_LOSS_LIMIT
-
-    if pos:
-        change = (price - pos["entry"]) / pos["entry"]
-
-        if (
-            change <= -STOP_LOSS
-            or change >= TAKE_PROFIT
-            or signal == "SELL / EXIT"
-        ):
-            exit_price = price * (1 - SLIPPAGE)
-            proceeds = pos["qty"] * exit_price * (1 - FEE_RATE)
-            pnl = proceeds - pos["cost"]
-
-            st.session_state.cash += proceeds
-
-            st.session_state.trades.append({
-                "time": datetime.now(timezone.utc).strftime(
-                    "%Y-%m-%d %H:%M UTC"
-                ),
-                "side": "SELL",
-                "price": exit_price,
-                "pnl": pnl
-            })
-
-            st.session_state.position = None
-            st.success(f"Simulated position closed. P/L: ${pnl:.2f}")
-            pos = None
-
-    if pos is None and signal == "BUY" and not halted:
-        spend = min(
-            st.session_state.cash,
-            current_equity * MAX_POSITION_FRACTION
-        )
-
-        if spend > 1:
-            entry_price = price * (1 + SLIPPAGE)
-            qty = (spend * (1 - FEE_RATE)) / entry_price
-
-            st.session_state.cash -= spend
-
-            st.session_state.position = {
-                "entry": entry_price,
-                "qty": qty,
-                "cost": spend
-            }
-
-            st.session_state.trades.append({
-                "time": datetime.now(timezone.utc).strftime(
-                    "%Y-%m-%d %H:%M UTC"
-                ),
-                "side": "BUY",
-                "price": entry_price,
-                "pnl": 0.0
-            })
-
-            st.success(f"Simulated BUY opened using ${spend:.2f}.")
-
-    pos = st.session_state.position
-    current_equity = equity(price)
-
-    c1, c2 = st.columns(2)
-    c1.metric("Simulated cash", f"${st.session_state.cash:.2f}")
-    c2.metric("Estimated equity", f"${current_equity:.2f}")
-
-    st.write(
-        "**Open position:**",
-        "None" if pos is None
-        else f"{pos['qty']:.6f} {symbol.split('/')[0]} at ${pos['entry']:,.2f}"
-    )
-
-    if halted:
-        st.warning("Risk brake active. New simulated entries are paused.")
-
-    st.line_chart(
-        df.set_index(
-            pd.to_datetime(df["time"], unit="ms", utc=True)
-        )["close"]
-    )
-
-except Exception as exc:
-    st.error("Could not load market data right now. Check your connection.")
-    st.caption(f"Technical detail: {exc}")
-
-
-# PERFORMANCE DASHBOARD
-st.divider()
-st.header("ECHO TRADER Performance")
-
-closed_trades = [
-    trade for trade in st.session_state.trades
-    if trade["side"] == "SELL"
-]
-
-total_trades = len(closed_trades)
-wins = [trade for trade in closed_trades if trade["pnl"] > 0]
-losses = [trade for trade in closed_trades if trade["pnl"] < 0]
-
-total_profit = sum(trade["pnl"] for trade in closed_trades)
-win_rate = (len(wins) / total_trades * 100) if total_trades else 0
-average_trade = total_profit / total_trades if total_trades else 0
-
-a, b = st.columns(2)
-a.metric("Realized P/L", f"${total_profit:+.2f}")
-b.metric("Win rate", f"{win_rate:.1f}%")
-
-c, d = st.columns(2)
-c.metric("Closed trades", total_trades)
-d.metric("Wins / Losses", f"{len(wins)} / {len(losses)}")
-
-st.metric("Average P/L per closed trade", f"${average_trade:+.2f}")
-
-if closed_trades:
-    history = pd.DataFrame(closed_trades)
-    history["cumulative_pnl"] = history["pnl"].cumsum()
-
-    st.subheader("Cumulative trading results")
-    st.line_chart(
-        history.set_index("time")["cumulative_pnl"]
-    )
-
-    st.subheader("Closed trade history")
-    display_history = history[["time", "price", "pnl"]].copy()
-    display_history.columns = ["Time", "Exit price", "Profit / Loss"]
-    st.dataframe(display_history, use_container_width=True)
-
-else:
-    st.info("No closed trades yet. Performance stats will appear here.")
-
-st.caption(
-    "Performance reflects this app session's simulated closed trades. "
-    "It may reset if the app session restarts."
-)
-
-st.divider()
-
-if st.button("Reset paper account to $50"):
-    for key in [
-        "cash",
-        "position",
-        "trades",
-        "equity_peak",
-        "day_start_equity",
-        "previous_live_price"
-    ]:
-        st.session_state.pop(key, None)
-
-    st.rerun()
-
-st.caption(
-    "Educational paper-trading prototype. Simulated results do not "
-    "predict real trading performance. No broker connection."
-)
+        frame=candles(market); price=ticker(market)
+        frames[market],prices[market]=frame,price
+        row=frame.iloc[-2] if len(frame)>1 else frame.iloc[-1]
+        signal=get_signal(row)
+        scan.append({"Market":market,"Live price":price,"Signal":signal["action"],
+                     "RSI":round(signal["rsi"],1),
+                     "Trend":"Bullish" if row["ema9"]>row["ema21"] else "Bearish"})
+    except Exception as exc:
+        st.warning(f"{market} data unavailable: {exc}")
+if scan: st.dataframe(pd.DataFrame(scan),use_container_width=True,hide_index=True)
+
+selected=st.selectbox("Market details",MARKETS)
+if selected in frames:
+    frame,price=frames[selected],prices[selected]
+    row=frame.iloc[-2] if len(frame)>1 else frame.iloc[-1]
+    signal=get_signal(row)
+    candle_id=str(int(row["time"]))
+    # Monitor protective exits on every refresh, not just once per candle.
+    open_pos=state.get("position")
+    if open_pos and open_pos["symbol"] in prices:
+        position_price=prices[open_pos["symbol"]]
+        move=(position_price-open_pos["entry"])/open_pos["entry"]
+        if move<=-STOP: close_position(position_price,"Stop-loss")
+        elif move>=TARGET: close_position(position_price,"Take-profit")
+    if state["last_candle"].get(selected)!=candle_id:
+        state["last_candle"][selected]=candle_id
+        open_pos=state.get("position")
+        portfolio_mark=prices.get(open_pos["symbol"], price) if open_pos else price
+        current=equity(portfolio_mark)
+        today=datetime.now(timezone.utc).date().isoformat()
+        if state["day_key"]!=today:
+            state["day_key"]=today; state["day_start_equity"]=current
+            alert("Daily risk baseline reset (UTC).")
+        state["equity_peak"]=max(float(state["equity_peak"]),current)
+        dd=(state["equity_peak"]-current)/state["equity_peak"] if state["equity_peak"] else 0
+        daily=max(0,(state["day_start_equity"]-current)/state["day_start_equity"]) if state["day_start_equity"] else 0
+        halted=dd>=MAX_DD or daily>=DAILY_LIMIT
+        pos=state.get("position")
+        if pos and pos["symbol"]==selected and signal["action"]=="EXIT":
+            close_position(price,"Strategy exit")
+        if state["bot_running"] and not halted and state.get("position") is None and signal["action"]=="BUY":
+            entry=price*(1+SLIPPAGE)
+            sizing=calculate_affordable_position_size(
+                equity=current, cash=float(state["cash"]), entry_price=entry,
+                stop_price=entry*(1-STOP), fee_rate=FEE,
+                risk_fraction=RISK_FRACTION, max_position_fraction=FRACTION,
+            )
+            spend=sizing["total_cost"]
+            qty=sizing["quantity"]
+            if qty>0 and spend>1:
+                state["cash"]-=spend
+                state["position"]={"symbol":selected,"entry":entry,"qty":qty,"cost":spend}
+                state["trades"].append({"time":datetime.now(timezone.utc).isoformat(),"symbol":selected,
+                    "side":"OPEN","entry":entry,"price":entry,"qty":qty,"pnl":0.0,
+                    "reason":signal["reason"],"status":"open"})
+                alert(f"{selected} paper BUY opened at USD {entry:,.2f}")
+        if halted and state["bot_running"]:
+            state["bot_running"]=False; alert("Risk brake paused new entries.")
+    a,b,c=st.columns(3)
+    a.metric(f"{selected} live price",f"USD {price:,.2f}")
+    b.metric("Signal",signal["action"])
+    c.metric("RSI",f"{signal['rsi']:.1f}")
+    st.caption(signal["reason"])
+    chart=frame.tail(100).copy()
+    chart["datetime"]=pd.to_datetime(chart["time"],unit="ms",utc=True)
+    st.line_chart(chart.set_index("datetime")[["close","ema9","ema21"]])
+
+# Portfolio
+st.header("Paper portfolio")
+pos=state.get("position")
+mark=prices.get(pos["symbol"],0) if pos else prices.get(selected,0)
+total_equity=equity(mark) if mark else float(state["cash"])
+daily_pnl=total_equity-float(state["day_start_equity"])
+a,b,c,d=st.columns(4)
+a.metric("Cash",f"USD {state['cash']:.2f}")
+b.metric("Estimated equity",f"USD {total_equity:.2f}")
+c.metric("Open P/L",f"USD {total_equity-state['cash']:+.2f}")
+d.metric("Daily P/L",f"USD {daily_pnl:+.2f}")
+if pos: st.write(f"Open: {pos['symbol']} • {pos['qty']:.6f} units • entry USD {pos['entry']:,.2f}")
+else: st.write("Open position: None")
+st.caption("Risk controls: 0.5% equity risk per trade • 25% max position • 1.5% stop-loss • 2.5% take-profit • 3% daily loss brake • 10% max drawdown brake.")
+
+# Journal and stats
+st.header("Trade journal & performance")
+closed=[t for t in state["trades"] if t.get("status")=="closed"]
+pnls=[float(t.get("pnl",0)) for t in closed]
+wins=[p for p in pnls if p>0]
+net=sum(pnls)
+x1,x2,x3,x4=st.columns(4)
+x1.metric("Realized P/L",f"USD {net:+.2f}")
+x2.metric("Closed trades",len(closed))
+x3.metric("Win rate",f"{len(wins)/len(closed)*100 if closed else 0:.1f}%")
+x4.metric("Average trade",f"USD {net/len(closed) if closed else 0:+.2f}")
+if state["trades"]:
+    st.dataframe(pd.DataFrame(state["trades"][::-1]),use_container_width=True,hide_index=True)
+    st.download_button("Download trade journal CSV",pd.DataFrame(state["trades"]).to_csv(index=False).encode(),
+                       "echo_trade_journal.csv","text/csv")
+else: st.info("No paper trades yet.")
+
+# Backtesting
+st.header("Strategy backtest")
+st.caption("Prior-candle signals execute at the next candle open. Fees and slippage are included; historical results are not predictions.")
+if st.button("Run BTC/USD backtest"):
+    try: st.session_state.backtest=run_backtest(candles("BTC/USD"),STARTING_CASH,FRACTION,STOP,TARGET,FEE,SLIPPAGE)
+    except Exception as exc: st.error(f"Backtest failed: {exc}")
+if "backtest" in st.session_state:
+    result=st.session_state.backtest
+    q1,q2,q3,q4=st.columns(4)
+    q1.metric("Final equity",f"USD {result['final_equity']:.2f}")
+    q2.metric("Net P/L",f"USD {result['net_pnl']:+.2f}")
+    q3.metric("Win rate",f"{result['win_rate']:.1f}%")
+    q4.metric("Max drawdown",f"{result['max_drawdown']:.1f}%")
+    q5,q6,q7=st.columns(3)
+    q5.metric("Profit factor",f"{result['profit_factor']:.2f}" if result["profit_factor"] != float("inf") else "∞")
+    q6.metric("Trade expectancy",f"USD {result['expectancy']:+.2f}")
+    q7.metric("Longest losing streak",result["max_consecutive_losses"])
+
+# Alerts and persistence
+st.header("Alerts")
+for item in state["alerts"][:12]: st.write("• "+item)
+with st.expander("Storage status"): st.write(st.session_state.storage_message)
+
+with st.expander("Danger zone — reset paper account"):
+    st.warning("Reset replaces saved balance and trade history with a fresh $50 account.")
+    confirmed=st.checkbox("I understand this deletes my saved paper history.")
+    if st.button("Reset account to $50",disabled=not confirmed):
+        state.clear(); state.update(fresh_state()); persist()
+        st.session_state.pop("backtest",None); st.rerun()
+
+st.session_state.storage_message=save_state(state)[1]
+st.caption("Paper trading only. No broker API, live orders, leverage, or real-money execution.")
