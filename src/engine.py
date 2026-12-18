@@ -36,7 +36,8 @@ def run_backtest(df, starting_cash=50.0, fraction=.25, stop=.015, target=.025, f
                 cash += proceeds
                 pos = None
         if pos is None and signal["action"] == "BUY":
-            spend = min(cash, starting_cash*fraction)
+            current_equity = cash + (pos["qty"] * price if pos else 0.0)
+            spend = min(cash, current_equity*fraction)
             if spend > 1:
                 entry = price*(1+slip)
                 qty = spend*(1-fee)/entry
